@@ -1,0 +1,1727 @@
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define MAX_CODIGO             32
+#define MAX_NOMBRE             60
+#define MAX_INST              120
+#define MAX_REGION             40
+#define MAX_AREA               40
+#define MAX_NARRATIVA         320
+#define MAX_LINEA            4096
+#define MAX_RECOM               6
+#define NUM_DIMENSIONES         6
+#define NUM_ITEMS_RIASEC       18
+#define NUM_CARRERAS           18
+#define NUM_RECURSOS_CAAS       4
+#define NUM_PREGUNTAS_SAVICKAS  8
+
+/* Umbrales con fuente explicita */
+#define UMBRAL_DEPENDENCIA_IA   5   /* PRISMA Estudio #5: >=5 sesiones/sem */
+#define NIVEL_CONFIANZA_MIN    60   /* PRISMA Estudio #2: piso contextual 60% */
+#define EDAD_MINIMA            10
+#define EDAD_MAXIMA            90
+#define EDAD_MAYORIA           18   /* Ley 1581 de 2012: proteccion de menores */
+
+/* Etapas evolutivas de Donald Super (1990) por edad */
+#define SUPER_MAX_CRECIMIENTO  14   /* 0-14 anos: Crecimiento */
+#define SUPER_MAX_EXPLORACION  24   /* 15-24 anos: Exploracion */
+#define SUPER_MAX_ESTABLECIM   44   /* 25-44 anos: Establecimiento */
+#define SUPER_MAX_MANTENIM     64   /* 45-64 anos: Mantenimiento (65+: Desaceleracion) */
+
+#define ARCHIVO_DATOS        "svi_expedientes.csv"
+#define ARCHIVO_DESCARTE     "svi_lineas_no_cargadas.csv"
+#define VERSION_APP          "4.0-C11"
+
+/* Codigos de retorno de lectura (eliminan exit() abrupto y globales de error) */
+#define LECTURA_OK              0
+#define LECTURA_EOF            -1
+#define LECTURA_TRUNCADA        1
+
+/* ---------------------------------------------------------------------------
+ *  TIPOS DE DATOS DEL DOMINIO
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    int realista;       /* R */
+    int investigativo;  /* I */
+    int artistico;      /* A */
+    int social;         /* S */
+    int emprendedor;    /* E */
+    int convencional;   /* C */
+} PerfilRIASEC;
+
+typedef struct {
+    /* Identificacion y proteccion de datos (Ley 1581/2012 + codigo interno) */
+    int          idSesion;
+    char         codigoInterno[MAX_CODIGO];
+    char         nombre[MAX_NOMBRE];
+    int          edad;
+    int          semestre;
+    char         institucion[MAX_INST];
+    char         fechaAplicacion[24];
+    char         orientador[MAX_NOMBRE];
+    char         modalidad;                 /* 'I' = Individual | 'G' = Grupal */
+    int          consentimientoDatos;       /* 1 = autorizado */
+    char         acudiente[MAX_NOMBRE];     /* Obligatorio si edad < 18 */
+
+    /* Etapa evolutiva real segun Donald Super (basada en edad) */
+    char         etapaSuper[32];
+
+    /* Contextualizacion territorial */
+    char         region[MAX_REGION];
+    char         areaInteres[MAX_AREA];
+
+    /* Nucleo psicometrico ipsativo RIASEC (Holland, 1997) */
+    PerfilRIASEC perfil;
+    int          testAplicado;
+    char         codigoDominante;
+    char         codigoCompuesto[4];        /* Top 3 Holland (ej. "RIA") */
+    char         letrasEmpatadas[7];        /* Todas las letras empatadas en max */
+    int          hayEmpateDominante;
+
+    /* Entrevista narrativa de Construccion de Carrera (Savickas, 2012) - 8 bloques */
+    int          narrativaAplicada;
+    char         narrativa[NUM_PREGUNTAS_SAVICKAS][MAX_NARRATIVA];
+
+    /* Recursos de adaptabilidad CAAS (1-5 por recurso) */
+    int          caasAplicado;
+    int          adaptabilidad[NUM_RECURSOS_CAAS];
+
+    /* Auditoria de completitud y coherencia (0-100) */
+    int          indiceConsistencia;
+    int          banderaInconsistencia;
+
+    /* Monitor de uso de IA generativa */
+    int          sesionesSemanaIA;
+    int          alertaDependenciaIA;
+
+    /* Plan de accion a 2 semanas (sin preguntas repetidas) */
+    char         accionConcreta[MAX_NARRATIVA];
+    char         fechaSeguimiento[20];
+
+    /* Evaluacion de calidad del consejo (distingue no evaluado) */
+    int          puntajeCalidad;
+    int          calidadEvaluada;
+
+    char         selloTiempo[30];
+} Estudiante;
+
+/* Contenedor unico en memoria declarado en main() y pasado por puntero */
+typedef struct {
+    Estudiante datos[MAX_ESTUDIANTES];
+    int        n;
+    int        hayCambiosSinGuardar;
+    int        registrosExcedentesArchivo;
+    int        lineasDanadasArchivo;
+} Registro;
+
+typedef struct {
+    const char *textoA;
+    int         dimA;
+    const char *textoB;
+    int         dimB;
+} ItemRIASEC;
+
+typedef struct {
+    char        codigo;
+    const char *carrera;
+    const char *contextoBase;
+} CarreraCurada;
+
+/* ---------------------------------------------------------------------------
+ *  TABLAS INMUTABLES A NIVEL DE ARCHIVO (static const)
+ * ------------------------------------------------------------------------- */
+static const char LETRAS_RIASEC[NUM_DIMENSIONES] = {'R', 'I', 'A', 'S', 'E', 'C'};
+
+static const char * const NOMBRES_RIASEC[NUM_DIMENSIONES] = {
+    "Realista", "Investigativo", "Artistico",
+    "Social", "Emprendedor", "Convencional"
+};
+
+static const char * const NOMBRES_CAAS[NUM_RECURSOS_CAAS] = {
+    "Preocupacion por el futuro",
+    "Control sobre las decisiones",
+    "Curiosidad para explorar alternativas",
+    "Confianza para afrontar retos"
+};
+
+/* 8 preguntas unicas sin repeticiones (corrige duplicados de Castro/Castano y
+ * conserva todos los ejes de Savickas que Gaviria perdia) */
+static const char * const PREGUNTAS_SAVICKAS[NUM_PREGUNTAS_SAVICKAS] = {
+    "1. Modelos: A quien admirabas en tu infancia y que cualidades destacabas de esa persona?",
+    "2. Contenidos: Que programas, libros, canales o temas sigues con mayor interes?",
+    "3. Historia favorita: Cual es tu historia o pelicula favorita y como se relaciona con tu vida?",
+    "4. Lema personal: Tienes una frase o dicho que te represente? Que significa para ti?",
+    "5. Recuerdo temprano: Relata un recuerdo significativo de tu infancia y ponle un titulo.",
+    "6. Materias y tiempo libre: Que materias o actividades disfrutas mas y en cuales destacas?",
+    "7. Identidad (Yo soy): Completa en 2 o 3 frases: 'Yo soy alguien que...'",
+    "8. Carta al Yo Futuro: Que consejo o meta le escribes a tu yo de dentro de 10 anos?"
+};
+
+#define NUM_COLUMNAS_CSV 39
+
+/* Verificacion en tiempo de compilacion (sugerida en retroalimentacion de Castro) */
+_Static_assert(sizeof(PREGUNTAS_SAVICKAS) / sizeof(PREGUNTAS_SAVICKAS[0]) == NUM_PREGUNTAS_SAVICKAS,
+               "NUM_PREGUNTAS_SAVICKAS debe coincidir con el arreglo PREGUNTAS_SAVICKAS");
+_Static_assert(sizeof(NOMBRES_CAAS) / sizeof(NOMBRES_CAAS[0]) == NUM_RECURSOS_CAAS,
+               "NUM_RECURSOS_CAAS debe coincidir con NOMBRES_CAAS");
+
+/* 18 items de eleccion forzada: cada dimension aparece 6 veces y los 15 pares
+ * posibles se comparan al menos una vez (nucleo validado de Hernandez). */
+static const ItemRIASEC ITEMS_RIASEC[NUM_ITEMS_RIASEC] = {
+    {"Reparar motores o equipos electronicos",       0, "Disenar un experimento cientifico",           1},
+    {"Trabajar al aire libre con herramientas",      0, "Pintar o esculpir una obra",                  2},
+    {"Operar maquinaria o equipos tecnicos",         0, "Convencer a un grupo en una reunion",         4},
+    {"Investigar la causa de un fenomeno",           1, "Ayudar a alguien con problemas personales",   3},
+    {"Resolver problemas matematicos complejos",       1, "Llevar registros contables precisos",         5},
+    {"Analizar datos estadisticos",                  1, "Escribir poesia o narrativa",                 2},
+    {"Componer musica o escribir guiones",           2, "Organizar eventos para una comunidad",        3},
+    {"Disenar paginas web con estetica creativa",    2, "Vender productos o servicios",                4},
+    {"Interpretar obras de teatro",                  2, "Verificar la exactitud de documentos",        5},
+    {"Ensenar a ninos o jovenes",                    3, "Trabajar solo en un laboratorio",             1},
+    {"Aconsejar a personas en crisis",               3, "Construir estructuras con materiales",        0},
+    {"Coordinar voluntariado social",                3, "Disenar una campana publicitaria",          4},
+    {"Liderar un equipo en un proyecto",             4, "Clasificar y archivar documentos",            5},
+    {"Negociar contratos comerciales",               4, "Estudiar el comportamiento animal",           1},
+    {"Iniciar un proyecto o emprendimiento",         4, "Restaurar objetos antiguos",                  0},
+    {"Ordenar y clasificar bases de datos",          5, "Improvisar un discurso artistico",            2},
+    {"Cumplir procedimientos establecidos",          5, "Resolver conflictos interpersonales",         3},
+    {"Preparar informes financieros detallados",     5, "Explorar bosques o ecosistemas",              0}
+};
+
+static const CarreraCurada BANCO_CARRERAS[NUM_CARRERAS] = {
+    {'R', "Ingenieria Mecanica / Industrial",  "Manufactura, mantenimiento y procesos"},
+    {'R', "Tecnologia en Electromecanica",     "Soporte tecnico e infraestructura"},
+    {'R', "Agronomia / Agroindustria",         "Produccion rural y cadenas agroalimentarias"},
+    {'I', "Ciencia de Datos / Estadistica",    "Analitica, investigacion y modelado"},
+    {'I', "Biologia / Biotecnologia",          "Laboratorio, salud y biodiversidad"},
+    {'I', "Matematicas / Fisica",              "Modelacion cientifica y docencia"},
+    {'A', "Diseno Grafico / Multimedia",       "Comunicacion visual y medios digitales"},
+    {'A', "Arquitectura y Urbanismo",          "Diseno espacial y desarrollo urbano"},
+    {'A', "Comunicacion Social / Audiovisual", "Narrativas, medios y gestion cultural"},
+    {'S', "Psicologia",                        "Salud mental, educacion y bienestar"},
+    {'S', "Licenciaturas / Pedagogia",         "Formacion educativa y desarrollo humano"},
+    {'S', "Trabajo Social",                    "Intervencion comunitaria y politicas sociales"},
+    {'E', "Administracion de Empresas",        "Gestion organizacional y estrategia"},
+    {'E', "Marketing Digital y Negocios",      "Comercio, posicionamiento y mercados"},
+    {'E', "Emprendimiento / Finanzas",         "Proyectos productivos y gestion de capital"},
+    {'C', "Contaduria Publica",                "Normativa tributaria, auditoria y control"},
+    {'C', "Logistica y Cadenas de Suministro", "Operaciones, inventarios y distribucion"},
+    {'C', "Ingenieria de Sistemas / TI",       "Desarrollo de software y gestion de datos"}
+};
+
+static const char * const CONSEJOS_YO_FUTURO[NUM_DIMENSIONES] = {
+    "Tu capacidad para construir y resolver problemas tangibles abrira puertas reales.",
+    "Las preguntas que hoy te inquietan seran la base de tu rigor analitico e investigativo.",
+    "Tu sensibilidad creativa sera tu sello profesional; conserva espacios para innovar.",
+    "El impacto en las personas a las que acompanas definira el sentido de tu vocacion.",
+    "Tu iniciativa para liderar proyectos convertira las ideas en realidades sostenibles.",
+    "Tu metodo, orden y precision seran fundamentales para tomar decisiones confiables."
+};
+
+/* ===========================================================================
+ *  PROTOTIPOS DE FUNCIONES
+ * =========================================================================== */
+/* 1. Utilidades de E/S, validacion y normalizacion */
+static void limpiarBuffer(void);
+static int  leerCadena(const char *prompt, char *dest, size_t tam);
+static int  leerOpcionExacta(const char *prompt, const char *validas, char *out);
+static int  convertirEntero(const char *texto, int *resultado);
+static int  leerEntero(const char *prompt, int minimo, int maximo, int *out);
+static int  validarFechaDDMMAAAA(const char *fecha);
+static int  leerFecha(const char *prompt, char *dest, size_t tam);
+static int  selloTiempoActual(char *dest, size_t tam);
+static void sanitizarNombreArchivo(const char *origen, char *dest, size_t tam);
+static void sanitizarCampoCSV(char *texto);
+static void normalizarTextoBusqueda(const char *origen, char *dest, size_t tam);
+static int  indiceDimension(char letra);
+static void pausar(void);
+
+/* 2. Persistencia auditada CSV */
+static void registrarLineaDescartada(const char *motivo, const char *lineaOriginal);
+static int  parsearLineaCSV(char *linea, Estudiante *e);
+static void cargarDatosCSV(Registro *reg);
+static int  persistenciaDatosCSV(Registro *reg);
+
+/* 3. Gestion y consulta de expedientes */
+static void        listarEstudiantesResumen(const Registro *reg);
+static Estudiante *seleccionarEstudiante(Registro *reg);
+static void        consultarExpedienteCompleto(const Registro *reg);
+
+/* 4. Funciones puras de dominio psicometrico y vocacional */
+static void clasificarEtapaSuper(int edad, char *dest, size_t tam);
+static void calcularCodigoHolland(const PerfilRIASEC *p, char *dom,
+                                  char comp[4], char emp[7], int *hayEmpate);
+static int  calcularIndiceConsistencia(const Estudiante *e);
+static void actualizarConsistencia(Estudiante *e);
+static void contextualizarNotaRegional(const char *region, char *notaOut, size_t tam);
+
+/* 5. Modulos interactivos */
+static int  registrarEstudiante(Registro *reg);
+static int  aplicarItemsRIASEC(PerfilRIASEC *p);
+static void mostrarPerfilRIASEC(const Estudiante *e);
+static int  testVocacionalRIASEC(Estudiante *e);
+static void motorRecomendaciones(const Estudiante *e);
+static int  contextualizadorRegional(Estudiante *e);
+static void auditorConsistencia(Estudiante *e);
+static int  entrevistaNarrativaSavickas(Estudiante *e);
+static int  evaluarAdaptabilidadCAAS(Estudiante *e);
+static int  monitorDependenciaIA(Estudiante *e);
+static int  definirPlanAccion(Estudiante *e);
+static void generarExpedienteVocacional(const Estudiante *e);
+static void aplicacionProfesores(void);
+static int  evaluadorCalidadConsejo(Estudiante *e);
+static void estadisticasYReportes(const Registro *reg);
+static void alertaEtica(void);
+static void menuPrincipal(Registro *reg);
+
+/* ===========================================================================
+ *  1. UTILIDADES DE ENTRADA/SALIDA, VALIDACION Y NORMALIZACION
+ * =========================================================================== */
+
+static void limpiarBuffer(void) {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF) { }
+}
+
+/* Lee una linea acotada por tam.
+ * Contrato:
+ *   LECTURA_OK       (0) : linea completa leida y sin '\n'.
+ *   LECTURA_TRUNCADA (1) : linea excedio tam-1; recortada con aviso y buffer limpio.
+ *   LECTURA_EOF     (-1) : fin de entrada (stdin cerrado). */
+static int leerCadena(const char *prompt, char *dest, size_t tam) {
+    if (tam == 0) return LECTURA_EOF;
+    printf("%s", prompt);
+    fflush(stdout);
+
+    if (fgets(dest, (int)tam, stdin) == NULL) {
+        dest[0] = '\0';
+        return LECTURA_EOF;
+    }
+
+    size_t len = strlen(dest);
+    if (len > 0 && dest[len - 1] == '\n') {
+        dest[len - 1] = '\0';
+        return LECTURA_OK;
+    }
+
+    limpiarBuffer();
+    printf("  [Aviso] Texto recortado a %zu caracteres.\n", tam - 1);
+    return LECTURA_TRUNCADA;
+}
+
+/* Exige exactamente un caracter perteneciente a `validas` (insensible a mayusculas).
+ * Rechaza lineas vacias y palabras largas como "Adios". */
+static int leerOpcionExacta(const char *prompt, const char *validas, char *out) {
+    char buf[MAX_LINEA];
+    for (;;) {
+        int rc = leerCadena(prompt, buf, sizeof(buf));
+        if (rc == LECTURA_EOF) return LECTURA_EOF;
+
+        size_t ini = 0;
+        while (buf[ini] == ' ' || buf[ini] == '\t') ini++;
+        size_t fin = strlen(buf);
+        while (fin > ini && (buf[fin - 1] == ' ' || buf[fin - 1] == '\t')) fin--;
+
+        if (fin - ini == 1) {
+            char c = (char)toupper((unsigned char)buf[ini]);
+            if (strchr(validas, c) != NULL) {
+                *out = c;
+                return LECTURA_OK;
+            }
+        }
+        printf("  -> Entrada invalida. Escriba exactamente una letra valida (%s).\n",
+               validas);
+    }
+}
+
+static int convertirEntero(const char *texto, int *resultado) {
+    char *fin = NULL;
+    errno = 0;
+    long valor = strtol(texto, &fin, 10);
+
+    while (fin && isspace((unsigned char)*fin)) fin++;
+    if (!texto || texto[0] == '\0' || texto == fin || *fin != '\0' ||
+        errno == ERANGE || valor < INT_MIN || valor > INT_MAX) {
+        return 0;
+    }
+    *resultado = (int)valor;
+    return 1;
+}
+
+/* Lee un entero validado en [minimo, maximo]. Devuelve LECTURA_OK o LECTURA_EOF. */
+static int leerEntero(const char *prompt, int minimo, int maximo, int *out) {
+    char buf[MAX_LINEA];
+    int valor = 0;
+    for (;;) {
+        int rc = leerCadena(prompt, buf, sizeof(buf));
+        if (rc == LECTURA_EOF) return LECTURA_EOF;
+
+        if (convertirEntero(buf, &valor) && valor >= minimo && valor <= maximo) {
+            *out = valor;
+            return LECTURA_OK;
+        }
+        printf("  -> Valor invalido. Ingrese un entero entre %d y %d.\n",
+               minimo, maximo);
+    }
+}
+
+/* Valida estrictamente formato DD/MM/AAAA con dias por mes y bisiestos. */
+static int validarFechaDDMMAAAA(const char *f) {
+    if (!f || strlen(f) != 10) return 0;
+    if (f[2] != '/' || f[5] != '/') return 0;
+    for (int i = 0; i < 10; i++) {
+        if (i == 2 || i == 5) continue;
+        if (!isdigit((unsigned char)f[i])) return 0;
+    }
+    int dia  = (f[0] - '0') * 10 + (f[1] - '0');
+    int mes  = (f[3] - '0') * 10 + (f[4] - '0');
+    int anio = (f[6] - '0') * 1000 + (f[7] - '0') * 100 +
+               (f[8] - '0') * 10   + (f[9] - '0');
+
+    if (anio < 2020 || anio > 2100 || mes < 1 || mes > 12 || dia < 1) return 0;
+    int diasMes[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int bisiesto = ((anio % 4 == 0 && anio % 100 != 0) || (anio % 400 == 0));
+    if (bisiesto) diasMes[1] = 29;
+    return (dia <= diasMes[mes - 1]);
+}
+
+static int leerFecha(const char *prompt, char *dest, size_t tam) {
+    char buf[MAX_LINEA];
+    for (;;) {
+        int rc = leerCadena(prompt, buf, sizeof(buf));
+        if (rc == LECTURA_EOF) return LECTURA_EOF;
+        if (validarFechaDDMMAAAA(buf)) {
+            strncpy(dest, buf, tam - 1);
+            dest[tam - 1] = '\0';
+            return LECTURA_OK;
+        }
+        printf("  -> Fecha invalida. Use el formato estricto DD/MM/AAAA (ej. 15/12/2026).\n");
+    }
+}
+
+static int selloTiempoActual(char *dest, size_t tam) {
+    if (tam == 0) return 0;
+    time_t t = time(NULL);
+    if (t == (time_t)-1) {
+        dest[0] = '\0';
+        return 0;
+    }
+    struct tm *lt = localtime(&t);
+    if (!lt) {
+        dest[0] = '\0';
+        return 0;
+    }
+    return (strftime(dest, tam, "%Y-%m-%d %H:%M:%S", lt) > 0);
+}
+
+static void sanitizarNombreArchivo(const char *origen, char *dest, size_t tam) {
+    size_t j = 0;
+    for (size_t i = 0; origen[i] != '\0' && j + 1 < tam; i++) {
+        unsigned char c = (unsigned char)origen[i];
+        if (isalnum(c) || c == '-' || c == '_') {
+            dest[j++] = (char)c;
+        } else if (c == ' ') {
+            dest[j++] = '_';
+        }
+    }
+    if (j == 0 && tam > 1) {
+        strncpy(dest, "expediente", tam - 1);
+        dest[tam - 1] = '\0';
+    } else {
+        dest[j] = '\0';
+    }
+}
+
+static void sanitizarCampoCSV(char *texto) {
+    for (size_t i = 0; texto[i] != '\0'; i++) {
+        if (texto[i] == ';' || texto[i] == '\n' || texto[i] == '\r') {
+            texto[i] = ',';
+        }
+    }
+}
+
+/* Pliega UTF-8 acentuado (a, e, i, o, u, n) y mayusculas a ASCII plano. */
+static void normalizarTextoBusqueda(const char *origen, char *dest, size_t tam) {
+    size_t i = 0, j = 0;
+    while (origen[i] != '\0' && j + 1 < tam) {
+        unsigned char c = (unsigned char)origen[i];
+        if (c == 0xC3 && origen[i + 1] != '\0') {
+            unsigned char c2 = (unsigned char)origen[i + 1];
+            char rep = 0;
+            if (c2 == 0xA1 || c2 == 0x81) rep = 'a';
+            else if (c2 == 0xA9 || c2 == 0x89) rep = 'e';
+            else if (c2 == 0xAD || c2 == 0x8D) rep = 'i';
+            else if (c2 == 0xB3 || c2 == 0x93) rep = 'o';
+            else if (c2 == 0xBA || c2 == 0x9A ||
+                     c2 == 0xBC || c2 == 0x9C) rep = 'u';
+            else if (c2 == 0xB1 || c2 == 0x91) rep = 'n';
+            if (rep != 0) {
+                dest[j++] = rep;
+                i += 2;
+                continue;
+            }
+        }
+        dest[j++] = (char)tolower(c);
+        i++;
+    }
+    dest[j] = '\0';
+}
+
+static int indiceDimension(char letra) {
+    for (int i = 0; i < NUM_DIMENSIONES; i++) {
+        if (LETRAS_RIASEC[i] == letra) return i;
+    }
+    return 0;
+}
+
+static void pausar(void) {
+    printf("\nPresione ENTER para continuar...");
+    fflush(stdout);
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF) { }
+}
+
+/* ###########################################################################
+ *  ===========================================================================
+ *  RESPONSABLE: INTEGRANTE 2 - JONATAN GAVIRIA
+ *  MODULO 2: PERSISTENCIA AUDITADA EN CSV Y GESTION/CONSULTA DE EXPEDIENTES
+ *  ---------------------------------------------------------------------------
+ *  Alcance y responsabilidades:
+ *    1. Recuperacion segura de expedientes desde `svi_expedientes.csv`
+ *       (`cargarDatosCSV`, `parsearLineaCSV`) sin perdida silenciosa de datos.
+ *    2. Respaldo automatico de lineas malformadas o excedentes (>200) en
+ *       `svi_lineas_no_cargadas.csv` (`registrarLineaDescartada`).
+ *    3. Serializacion completa de las 39 columnas en CSV (`persistenciaDatosCSV`)
+ *       verificando retorno de `fprintf` y `fclose`.
+ *    4. Listado resumido, seleccion por ID de sesion (`seleccionarEstudiante`)
+ *       y consulta longitudinal completa por codigo interno
+ *       (`consultarExpedienteCompleto`).
+ *  ===========================================================================
+ * ########################################################################### */
+
+/* <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+ *  [FIN PARTE 1 - INTEGRANTE 1: JONATAN GAVIRIA]
+ *  Aqui termina el codigo de JONATAN GAVIRIA.
+ *  A continuacion empieza la parte de JAUNDI (Integrante 2).
+ * <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< */
+
+/* >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+ *  [INICIO PARTE 2 - INTEGRANTE 2: JAUNDI]
+ *  Aqui empieza el codigo de JAUNDI:
+ *  Persistencia auditada en CSV (`cargarDatosCSV`, `parsearLineaCSV`,
+ *  `persistenciaDatosCSV`), respaldo de errores y consulta de expedientes.
+ * >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> */
+
+/* ===========================================================================
+ *  2. PERSISTENCIA AUDITADA CSV (Sin perdida silenciosa de datos)
+ * =========================================================================== */
+
+static void registrarLineaDescartada(const char *motivo, const char *lineaOriginal) {
+    FILE *f = fopen(ARCHIVO_DESCARTE, "a");
+    if (!f) return;
+    fprintf(f, "[%s] %s\n", motivo, lineaOriginal);
+    fclose(f);
+}
+
+static int parsearLineaCSV(char *linea, Estudiante *e) {
+    memset(e, 0, sizeof(*e));
+
+    char *campos[NUM_COLUMNAS_CSV] = {0};
+    int idx = 0;
+    char *ptr = linea;
+    campos[idx++] = ptr;
+    while (*ptr != '\0' && idx < NUM_COLUMNAS_CSV) {
+        if (*ptr == ';') {
+            *ptr = '\0';
+            campos[idx++] = ptr + 1;
+        }
+        ptr++;
+    }
+    if (idx < NUM_COLUMNAS_CSV) return 0;
+
+    if (!convertirEntero(campos[0], &e->idSesion) ||
+        !convertirEntero(campos[4], &e->edad) ||
+        !convertirEntero(campos[5], &e->semestre)) {
+        return 0;
+    }
+
+    strncpy(e->selloTiempo,     campos[1],  sizeof(e->selloTiempo) - 1);
+    strncpy(e->codigoInterno,   campos[2],  sizeof(e->codigoInterno) - 1);
+    strncpy(e->nombre,          campos[3],  sizeof(e->nombre) - 1);
+    strncpy(e->institucion,     campos[6],  sizeof(e->institucion) - 1);
+    strncpy(e->fechaAplicacion, campos[7],  sizeof(e->fechaAplicacion) - 1);
+    strncpy(e->orientador,      campos[8],  sizeof(e->orientador) - 1);
+    e->modalidad = campos[9][0] ? campos[9][0] : 'I';
+    convertirEntero(campos[10], &e->consentimientoDatos);
+    strncpy(e->acudiente,       campos[11], sizeof(e->acudiente) - 1);
+    strncpy(e->etapaSuper,      campos[12], sizeof(e->etapaSuper) - 1);
+    strncpy(e->region,          campos[13], sizeof(e->region) - 1);
+    strncpy(e->areaInteres,     campos[14], sizeof(e->areaInteres) - 1);
+
+    convertirEntero(campos[15], &e->perfil.realista);
+    convertirEntero(campos[16], &e->perfil.investigativo);
+    convertirEntero(campos[17], &e->perfil.artistico);
+    convertirEntero(campos[18], &e->perfil.social);
+    convertirEntero(campos[19], &e->perfil.emprendedor);
+    convertirEntero(campos[20], &e->perfil.convencional);
+    convertirEntero(campos[21], &e->testAplicado);
+
+    e->codigoDominante = (campos[22][0] != '-') ? campos[22][0] : '\0';
+    if (strcmp(campos[23], "---") != 0) {
+        strncpy(e->codigoCompuesto, campos[23], sizeof(e->codigoCompuesto) - 1);
+    }
+    if (strcmp(campos[24], "-") != 0) {
+        strncpy(e->letrasEmpatadas, campos[24], sizeof(e->letrasEmpatadas) - 1);
+    }
+    convertirEntero(campos[25], &e->hayEmpateDominante);
+    convertirEntero(campos[26], &e->indiceConsistencia);
+    convertirEntero(campos[27], &e->banderaInconsistencia);
+    convertirEntero(campos[28], &e->sesionesSemanaIA);
+    convertirEntero(campos[29], &e->alertaDependenciaIA);
+    convertirEntero(campos[30], &e->puntajeCalidad);
+    convertirEntero(campos[31], &e->calidadEvaluada);
+    convertirEntero(campos[32], &e->narrativaAplicada);
+
+    /* Columna 33: 8 respuestas narrativas separadas por '|' */
+    char *pNar = campos[33];
+    for (int k = 0; k < NUM_PREGUNTAS_SAVICKAS && pNar && *pNar != '\0'; k++) {
+        char *sep = strchr(pNar, '|');
+        if (sep) *sep = '\0';
+        strncpy(e->narrativa[k], pNar, sizeof(e->narrativa[k]) - 1);
+        pNar = sep ? (sep + 1) : NULL;
+    }
+
+    convertirEntero(campos[34], &e->caasAplicado);
+    /* Columna 35: 4 valores CAAS separados por ',' */
+    sscanf(campos[35], "%d,%d,%d,%d",
+           &e->adaptabilidad[0], &e->adaptabilidad[1],
+           &e->adaptabilidad[2], &e->adaptabilidad[3]);
+
+    strncpy(e->accionConcreta,   campos[36], sizeof(e->accionConcreta) - 1);
+    strncpy(e->fechaSeguimiento, campos[37], sizeof(e->fechaSeguimiento) - 1);
+    /* Columna 38 reservada para version de esquema */
+    return 1;
+}
+
+static void cargarDatosCSV(Registro *reg) {
+    FILE *f = fopen(ARCHIVO_DATOS, "r");
+    if (!f) return;
+
+    char linea[MAX_LINEA];
+    if (fgets(linea, sizeof(linea), f) == NULL) {
+        fclose(f);
+        return;
+    }
+
+    while (fgets(linea, sizeof(linea), f) != NULL) {
+        size_t len = strlen(linea);
+        while (len > 0 && (linea[len - 1] == '\n' || linea[len - 1] == '\r')) {
+            linea[--len] = '\0';
+        }
+        if (len == 0) continue;
+
+        char respaldo[MAX_LINEA];
+        strncpy(respaldo, linea, sizeof(respaldo) - 1);
+        respaldo[sizeof(respaldo) - 1] = '\0';
+
+        if (reg->n >= MAX_ESTUDIANTES) {
+            reg->registrosExcedentesArchivo++;
+            registrarLineaDescartada("EXCEDENTE_CAPACIDAD_200", respaldo);
+            continue;
+        }
+
+        Estudiante e;
+        if (!parsearLineaCSV(linea, &e)) {
+            reg->lineasDanadasArchivo++;
+            registrarLineaDescartada("LINEA_MALFORMADA_O_INCOMPLETA", respaldo);
+            continue;
+        }
+
+        reg->datos[reg->n++] = e;
+    }
+
+    fclose(f);
+    if (reg->n > 0) {
+        printf("[Sistema] %d expedientes recuperados desde %s.\n",
+               reg->n, ARCHIVO_DATOS);
+    }
+    if (reg->lineasDanadasArchivo > 0 || reg->registrosExcedentesArchivo > 0) {
+        printf("[Alerta Integridad] %d lineas danadas y %d registros >%d "
+               "respaldados en %s.\n",
+               reg->lineasDanadasArchivo, reg->registrosExcedentesArchivo,
+               MAX_ESTUDIANTES, ARCHIVO_DESCARTE);
+    }
+}
+
+static int persistenciaDatosCSV(Registro *reg) {
+    if (reg->n == 0) {
+        printf("No hay expedientes para guardar.\n");
+        return 1;
+    }
+    FILE *f = fopen(ARCHIVO_DATOS, "w");
+    if (!f) {
+        printf("Error al abrir %s para escritura.\n", ARCHIVO_DATOS);
+        return 0;
+    }
+
+    int ok = 1;
+    if (fprintf(f, "idSesion;selloTiempo;codigoInterno;nombre;edad;semestre;"
+                   "institucion;fechaAplicacion;orientador;modalidad;"
+                   "consentimiento;acudiente;etapaSuper;region;areaInteres;"
+                   "R;I;A;S;E;C;testAplicado;codigoDominante;codigoCompuesto;"
+                   "letrasEmpatadas;hayEmpate;indiceConsistencia;banderaIncons;"
+                   "sesionesIA;alertaIA;puntajeCalidad;calidadEvaluada;"
+                   "narrativaAplicada;narrativa8;caasAplicado;caas4;"
+                   "accionConcreta;fechaSeguimiento;esquema\n") < 0) {
+        ok = 0;
+    }
+
+    for (int i = 0; i < reg->n && ok; i++) {
+        Estudiante c = reg->datos[i];
+        sanitizarCampoCSV(c.codigoInterno);
+        sanitizarCampoCSV(c.nombre);
+        sanitizarCampoCSV(c.institucion);
+        sanitizarCampoCSV(c.orientador);
+        sanitizarCampoCSV(c.acudiente);
+        sanitizarCampoCSV(c.region);
+        sanitizarCampoCSV(c.areaInteres);
+        sanitizarCampoCSV(c.accionConcreta);
+
+        char narUnida[NUM_PREGUNTAS_SAVICKAS * (MAX_NARRATIVA + 2)];
+        narUnida[0] = '\0';
+        for (int k = 0; k < NUM_PREGUNTAS_SAVICKAS; k++) {
+            sanitizarCampoCSV(c.narrativa[k]);
+            for (size_t m = 0; c.narrativa[k][m] != '\0'; m++) {
+                if (c.narrativa[k][m] == '|') c.narrativa[k][m] = '/';
+            }
+            if (k > 0) strncat(narUnida, "|", sizeof(narUnida) - strlen(narUnida) - 1);
+            strncat(narUnida, c.narrativa[k], sizeof(narUnida) - strlen(narUnida) - 1);
+        }
+
+        if (fprintf(f, "%d;%s;%s;%s;%d;%d;%s;%s;%s;%c;%d;%s;%s;%s;%s;"
+                       "%d;%d;%d;%d;%d;%d;%d;%c;%s;%s;%d;%d;%d;%d;%d;%d;%d;"
+                       "%d;%s;%d;%d,%d,%d,%d;%s;%s;%s\n",
+                    c.idSesion, c.selloTiempo, c.codigoInterno, c.nombre,
+                    c.edad, c.semestre, c.institucion, c.fechaAplicacion,
+                    c.orientador, c.modalidad ? c.modalidad : 'I',
+                    c.consentimientoDatos, c.acudiente, c.etapaSuper,
+                    c.region, c.areaInteres,
+                    c.perfil.realista, c.perfil.investigativo,
+                    c.perfil.artistico, c.perfil.social,
+                    c.perfil.emprendedor, c.perfil.convencional,
+                    c.testAplicado,
+                    c.codigoDominante ? c.codigoDominante : '-',
+                    c.codigoCompuesto[0] ? c.codigoCompuesto : "---",
+                    c.letrasEmpatadas[0] ? c.letrasEmpatadas : "-",
+                    c.hayEmpateDominante,
+                    c.indiceConsistencia, c.banderaInconsistencia,
+                    c.sesionesSemanaIA, c.alertaDependenciaIA,
+                    c.puntajeCalidad, c.calidadEvaluada,
+                    c.narrativaAplicada, narUnida,
+                    c.caasAplicado,
+                    c.adaptabilidad[0], c.adaptabilidad[1],
+                    c.adaptabilidad[2], c.adaptabilidad[3],
+                    c.accionConcreta, c.fechaSeguimiento, VERSION_APP) < 0) {
+            ok = 0;
+        }
+    }
+
+    if (fclose(f) != 0) ok = 0;
+
+    if (ok) {
+        reg->hayCambiosSinGuardar = 0;
+        printf(">> %d expedientes guardados exitosamente en %s\n",
+               reg->n, ARCHIVO_DATOS);
+    } else {
+        printf(">> Error de escritura al guardar %s.\n", ARCHIVO_DATOS);
+    }
+    return ok;
+}
+
+/* ===========================================================================
+ *  3. GESTION Y CONSULTA DE EXPEDIENTES
+ * =========================================================================== */
+
+static void listarEstudiantesResumen(const Registro *reg) {
+    printf("\n--- EXPEDIENTES REGISTRADOS (%d) ---\n", reg->n);
+    for (int i = 0; i < reg->n; i++) {
+        const Estudiante *e = &reg->datos[i];
+        printf("  [%d] Cod: %-10s | %s (%d anos, %s) | RIASEC: %s%s\n",
+               e->idSesion, e->codigoInterno, e->nombre, e->edad,
+               e->etapaSuper,
+               e->testAplicado ? e->codigoCompuesto : "Pendiente",
+               e->hayEmpateDominante ? " [EMPATE]" : "");
+    }
+}
+
+static Estudiante *seleccionarEstudiante(Registro *reg) {
+    if (reg->n == 0) {
+        printf("No hay expedientes registrados. Use primero la opcion 1.\n");
+        return NULL;
+    }
+    if (reg->n == 1) return &reg->datos[0];
+
+    listarEstudiantesResumen(reg);
+    int maxId = reg->datos[reg->n - 1].idSesion;
+    int idBuscado = 0;
+    printf("Ingrese ID de sesion (0 para la mas reciente #%d): ", maxId);
+    if (leerEntero("", 0, maxId, &idBuscado) == LECTURA_EOF) return NULL;
+
+    if (idBuscado == 0) return &reg->datos[reg->n - 1];
+
+    for (int i = 0; i < reg->n; i++) {
+        if (reg->datos[i].idSesion == idBuscado) return &reg->datos[i];
+    }
+    printf("ID no encontrado. Usando la sesion mas reciente.\n");
+    return &reg->datos[reg->n - 1];
+}
+
+/* Permite recuperar el expediente completo por codigo o ID para seguimiento
+ * longitudinal (sugerido en retroalimentacion de Castro). */
+static void consultarExpedienteCompleto(const Registro *reg) {
+    if (reg->n == 0) {
+        printf("No hay expedientes registrados.\n");
+        return;
+    }
+    listarEstudiantesResumen(reg);
+    char cod[MAX_CODIGO];
+    if (leerCadena("Ingrese codigo interno del estudiante a consultar: ",
+                   cod, sizeof(cod)) == LECTURA_EOF || cod[0] == '\0') {
+        return;
+    }
+
+    const Estudiante *e = NULL;
+    for (int i = 0; i < reg->n; i++) {
+        if (strcmp(reg->datos[i].codigoInterno, cod) == 0) {
+            e = &reg->datos[i];
+            break;
+        }
+    }
+    if (!e) {
+        printf("No se encontro ningun expediente con codigo '%s'.\n", cod);
+        return;
+    }
+
+    printf("\n==================== EXPEDIENTE #%d (%s) ====================\n",
+           e->idSesion, e->codigoInterno);
+    printf("Estudiante    : %s (%d anos) | Semestre/Grado: %d\n",
+           e->nombre, e->edad, e->semestre);
+    printf("Etapa Super   : %s (asignada por edad cronologica)\n", e->etapaSuper);
+    printf("Institucion   : %s | Orientador: %s\n", e->institucion, e->orientador);
+    printf("Region/Area   : %s / %s\n",
+           e->region[0] ? e->region : "(sin region)",
+           e->areaInteres[0] ? e->areaInteres : "(sin area)");
+
+    if (e->testAplicado) {
+        printf("Perfil RIASEC : %s (R=%d I=%d A=%d S=%d E=%d C=%d)%s\n",
+               e->codigoCompuesto,
+               e->perfil.realista, e->perfil.investigativo, e->perfil.artistico,
+               e->perfil.social,   e->perfil.emprendedor,   e->perfil.convencional,
+               e->hayEmpateDominante ? " [EMPATE]" : "");
+    }
+    if (e->caasAplicado) {
+        printf("Adaptabilidad : Preocupacion=%d/5 | Control=%d/5 | Curiosidad=%d/5 | Confianza=%d/5\n",
+               e->adaptabilidad[0], e->adaptabilidad[1],
+               e->adaptabilidad[2], e->adaptabilidad[3]);
+    }
+    if (e->narrativaAplicada) {
+        printf("\n--- Sintesis Narrativa (Savickas) ---\n");
+        printf("Lema personal : %s\n", e->narrativa[3]);
+        printf("Recuerdo      : %s\n", e->narrativa[4]);
+        printf("Yo soy        : %s\n", e->narrativa[6]);
+        printf("Carta YoFuturo: %s\n", e->narrativa[7]);
+    }
+    if (e->accionConcreta[0] != '\0') {
+        printf("\nPlan de accion: %s (Revision: %s)\n",
+               e->accionConcreta, e->fechaSeguimiento);
+    }
+}
+
+/* ###########################################################################
+ *  ===========================================================================
+ *  RESPONSABLE: INTEGRANTE 3 - MIGUEL CASTRO
+ *  MODULO 3: MOTOR PSICOMETRICO PURO Y LOGICA DE ORIENTACION VOCACIONAL
+ *  ---------------------------------------------------------------------------
+ *  Alcance y responsabilidades (funciones puras, desacopladas de consola):
+ *    1. Asignacion de la etapa evolutiva real de Donald Super (1990) segun
+ *       edad cronologica (`clasificarEtapaSuper`), corrigiendo la asignacion
+ *       por semestre.
+ *    2. Calculo del perfil ipsativo RIASEC de Holland (`calcularCodigoHolland`),
+ *       obteniendo codigo dominante, Top 3 compuesto y TODAS las dimensiones
+ *       empatadas en el primer lugar.
+ *    3. Calculo y actualizacion del indice de completitud y coherencia
+ *       (`calcularIndiceConsistencia`, `actualizarConsistencia`).
+ *    4. Generacion de notas contextualizadas segun el territorio del estudiante
+ *       (`contextualizarNotaRegional`).
+ *  ===========================================================================
+ * ########################################################################### */
+
+/* <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+ *  [FIN PARTE 2 - INTEGRANTE 2: JAUNDI]
+ *  Aqui termina el codigo de JAUNDI.
+ *  A continuacion empieza la parte de CASTRO (Integrante 3).
+ * <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< */
+
+/* >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+ *  [INICIO PARTE 3 - INTEGRANTE 3: CASTRO (MIGUEL CASTRO)]
+ *  Aqui empieza el codigo de CASTRO:
+ *  Motor psicometrico puro (etapas de Donald Super por edad, calculo RIASEC
+ *  ipsativo con deteccion de empates, coherencia y contexto territorial).
+ * >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> */
+
+/* ===========================================================================
+ *  4. FUNCIONES PURAS DE DOMINIO PSICOMETRICO Y VOCACIONAL
+ * =========================================================================== */
+
+/* Asigna la etapa evolutiva real de Donald Super (1990) segun edad cronologica
+ * (corrige el error conceptual H11 de Gaviria). */
+static void clasificarEtapaSuper(int edad, char *dest, size_t tam) {
+    const char *etapa = "Desaceleracion (65+)";
+    if (edad <= SUPER_MAX_CRECIMIENTO)      etapa = "Crecimiento (0-14)";
+    else if (edad <= SUPER_MAX_EXPLORACION) etapa = "Exploracion (15-24)";
+    else if (edad <= SUPER_MAX_ESTABLECIM)  etapa = "Establecimiento (25-44)";
+    else if (edad <= SUPER_MAX_MANTENIM)    etapa = "Mantenimiento (45-64)";
+
+    strncpy(dest, etapa, tam - 1);
+    dest[tam - 1] = '\0';
+}
+
+/* Funcion pura: calcula codigo dominante, Top 3 compuesto y TODAS las
+ * dimensiones empatadas en el puntaje maximo. */
+static void calcularCodigoHolland(const PerfilRIASEC *p, char *dom,
+                                  char comp[4], char emp[7], int *hayEmpate) {
+    struct { char letra; int puntos; } dims[NUM_DIMENSIONES] = {
+        {'R', p->realista},
+        {'I', p->investigativo},
+        {'A', p->artistico},
+        {'S', p->social},
+        {'E', p->emprendedor},
+        {'C', p->convencional}
+    };
+
+    for (int i = 0; i < NUM_DIMENSIONES - 1; i++) {
+        for (int j = 0; j < NUM_DIMENSIONES - 1 - i; j++) {
+            if (dims[j].puntos < dims[j + 1].puntos) {
+                char tl = dims[j].letra;
+                int  tp = dims[j].puntos;
+                dims[j].letra  = dims[j + 1].letra;
+                dims[j].puntos = dims[j + 1].puntos;
+                dims[j + 1].letra  = tl;
+                dims[j + 1].puntos = tp;
+            }
+        }
+    }
+
+    int maxPts = dims[0].puntos;
+    int k = 0;
+    for (int i = 0; i < NUM_DIMENSIONES; i++) {
+        if (dims[i].puntos == maxPts) {
+            emp[k++] = dims[i].letra;
+        }
+    }
+    emp[k] = '\0';
+
+    *dom       = dims[0].letra;
+    comp[0]    = dims[0].letra;
+    comp[1]    = dims[1].letra;
+    comp[2]    = dims[2].letra;
+    comp[3]    = '\0';
+    *hayEmpate = (k > 1) ? 1 : 0;
+}
+
+static int calcularIndiceConsistencia(const Estudiante *e) {
+    int base = 100;
+    if (e->region[0]      == '\0') base -= 25;
+    if (e->areaInteres[0] == '\0') base -= 20;
+
+    if (e->testAplicado && e->areaInteres[0] != '\0') {
+        char areaNorm[MAX_AREA];
+        normalizarTextoBusqueda(e->areaInteres, areaNorm, sizeof(areaNorm));
+
+        const char *claves1[NUM_DIMENSIONES] = {
+            "mecanica", "ciencia", "arte", "social", "negocio", "datos"
+        };
+        const char *claves2[NUM_DIMENSIONES] = {
+            "ingenieria", "biologia", "diseno", "educacion", "empresa", "sistemas"
+        };
+        const char *claves3[NUM_DIMENSIONES] = {
+            "agro", "investigacion", "musica", "psicologia", "finanzas", "contaduria"
+        };
+
+        int idx = indiceDimension(e->codigoDominante);
+        int coincide = (strstr(areaNorm, claves1[idx]) != NULL ||
+                        strstr(areaNorm, claves2[idx]) != NULL ||
+                        strstr(areaNorm, claves3[idx]) != NULL);
+        if (!coincide) base -= 15;
+    }
+
+    if (base < 0)   base = 0;
+    if (base > 100) base = 100;
+    return base;
+}
+
+static void actualizarConsistencia(Estudiante *e) {
+    e->indiceConsistencia    = calcularIndiceConsistencia(e);
+    e->banderaInconsistencia = (e->indiceConsistencia < NIVEL_CONFIANZA_MIN) ? 1 : 0;
+}
+
+static void contextualizarNotaRegional(const char *region, char *notaOut, size_t tam) {
+    if (!region || region[0] == '\0') {
+        snprintf(notaOut, tam, "Contexto general (complete opcion 4)");
+        return;
+    }
+    char regNorm[MAX_REGION];
+    normalizarTextoBusqueda(region, regNorm, sizeof(regNorm));
+
+    if (strstr(regNorm, "cauca") || strstr(regNorm, "popayan") ||
+        strstr(regNorm, "narino") || strstr(regNorm, "huila")) {
+        snprintf(notaOut, tam, "Suroccidente (%s): agroindustria, educacion y servicios",
+                 region);
+    } else if (strstr(regNorm, "bogota") || strstr(regNorm, "antioquia") ||
+               strstr(regNorm, "valle") || strstr(regNorm, "medellin") ||
+               strstr(regNorm, "cali")) {
+        snprintf(notaOut, tam, "Eje urbano (%s): servicios especializados, TI e industria",
+                 region);
+    } else {
+        snprintf(notaOut, tam, "Contrastar oferta SENA/IES acreditada en %s", region);
+    }
+}
+
+/* ###########################################################################
+ *  ===========================================================================
+ *  RESPONSABLE: INTEGRANTE 4 - [NOMBRE DEL CUARTO INTEGRANTE]
+ *  MODULO 4: INTERFAZ INTERACTIVA, ENTREVISTA SAVICKAS, CAAS, EXPORTACION TXT
+ *            Y ORQUESTACION DEL MENU PRINCIPAL
+ *  ---------------------------------------------------------------------------
+ *  Alcance y responsabilidades:
+ *    1. Registro transaccional con consentimiento informado y autorizacion de
+ *       acudiente para menores de 18 anos bajo Ley 1581 de 2012
+ *       (`registrarEstudiante`).
+ *    2. Aplicacion interactiva del test RIASEC de 18 items y presentacion de
+ *       pistas academicas territoriales (`testVocacionalRIASEC`,
+ *       `motorRecomendaciones`).
+ *    3. Entrevista narrativa de Construccion de Carrera en 8 preguntas unicas
+ *       + Carta al Yo Futuro (`entrevistaNarrativaSavickas`) y autoevaluacion
+ *       de adaptabilidad CAAS (`evaluarAdaptabilidadCAAS`).
+ *    4. Monitor de uso de IA, plan de accion a 2 semanas y exportacion sin
+ *       colisiones a `expediente_<id>_<codigoInterno>.txt`.
+ *    5. Orquestacion del ciclo de vida del programa (`menuPrincipal`, `main`).
+ *  ===========================================================================
+ * ########################################################################### */
+
+/* <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+ *  [FIN PARTE 3 - INTEGRANTE 3: CASTRO (MIGUEL CASTRO)]
+ *  Aqui termina el codigo de CASTRO.
+ *  A continuacion empieza la parte de CARLOS (Integrante 4).
+ * <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< */
+
+/* >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+ *  [INICIO PARTE 4 - INTEGRANTE 4: CARLOS HERNANDEZ GOMEZ]
+ *  Aqui empieza el codigo de CARLOS HERNANDEZ GOMEZ:
+ *  Modulos interactivos (Registro Ley 1581/2012, Test RIASEC, Savickas,
+ *  CAAS, Monitor IA, Plan a 2 semanas, Exportacion TXT) y `main()`.
+ * >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> */
+
+/* ===========================================================================
+ *  5. MODULOS INTERACTIVOS
+ * =========================================================================== */
+
+/* MODULO 1: Registro transaccional con codigo interno (Castro), edad para
+ * etapa de Super (Gaviria) y consentimiento Ley 1581/2012 (Hernandez). */
+static int registrarEstudiante(Registro *reg) {
+    if (reg->n >= MAX_ESTUDIANTES) {
+        printf("Capacidad maxima alcanzada (%d).\n", MAX_ESTUDIANTES);
+        return 0;
+    }
+
+    Estudiante nuevo;
+    memset(&nuevo, 0, sizeof(nuevo));
+    nuevo.idSesion = (reg->n == 0) ? 1 : reg->datos[reg->n - 1].idSesion + 1;
+
+    printf("\n========================================\n");
+    printf("  REGISTRO DE EXPEDIENTE VOCACIONAL #%d\n", nuevo.idSesion);
+    printf("========================================\n");
+
+    char aut = 'N';
+    if (leerOpcionExacta("Autoriza el tratamiento local de datos con fines "
+                         "orientativos (Ley 1581/2012)? (S/N): ",
+                         "SN", &aut) == LECTURA_EOF || aut != 'S') {
+        printf(">> Registro cancelado por falta de consentimiento informado.\n");
+        return 0;
+    }
+    nuevo.consentimientoDatos = 1;
+
+    if (leerCadena("Codigo interno del estudiante (NO use documento de identidad): ",
+                   nuevo.codigoInterno, sizeof(nuevo.codigoInterno)) == LECTURA_EOF ||
+        nuevo.codigoInterno[0] == '\0') {
+        printf("\n[Cancelado] Registro abortado sin guardar datos parciales.\n");
+        return 0;
+    }
+
+    if (leerCadena("Nombre completo del estudiante: ",
+                   nuevo.nombre, sizeof(nuevo.nombre)) == LECTURA_EOF ||
+        nuevo.nombre[0] == '\0') {
+        printf("\n[Cancelado] Registro abortado sin guardar datos parciales.\n");
+        return 0;
+    }
+
+    if (leerEntero("Edad (10-90): ", EDAD_MINIMA, EDAD_MAXIMA, &nuevo.edad) == LECTURA_EOF) {
+        printf("\n[Cancelado] Registro abortado sin guardar datos parciales.\n");
+        return 0;
+    }
+
+    if (nuevo.edad < EDAD_MAYORIA) {
+        char autAcud = 'N';
+        printf("  [Proteccion de Menores] Estudiante menor de edad (%d anos).\n",
+               nuevo.edad);
+        if (leerOpcionExacta("  Cuenta con autorizacion expresa de padre/acudiente? (S/N): ",
+                             "SN", &autAcud) == LECTURA_EOF || autAcud != 'S') {
+            printf(">> Registro cancelado: se requiere autorizacion del acudiente.\n");
+            return 0;
+        }
+        if (leerCadena("  Nombre completo del acudiente que autoriza: ",
+                       nuevo.acudiente, sizeof(nuevo.acudiente)) == LECTURA_EOF ||
+            nuevo.acudiente[0] == '\0') {
+            printf("\n[Cancelado] Registro abortado sin datos del acudiente.\n");
+            return 0;
+        }
+    }
+
+    clasificarEtapaSuper(nuevo.edad, nuevo.etapaSuper, sizeof(nuevo.etapaSuper));
+
+    if (leerEntero("Semestre o grado cursado (0 si no aplica, 1-12): ",
+                   0, 12, &nuevo.semestre) == LECTURA_EOF) {
+        printf("\n[Cancelado] Registro abortado sin guardar datos parciales.\n");
+        return 0;
+    }
+
+    if (leerCadena("Institucion educativa: ",
+                   nuevo.institucion, sizeof(nuevo.institucion)) == LECTURA_EOF ||
+        nuevo.institucion[0] == '\0') {
+        printf("\n[Cancelado] Registro abortado sin guardar datos parciales.\n");
+        return 0;
+    }
+
+    selloTiempoActual(nuevo.fechaAplicacion, sizeof(nuevo.fechaAplicacion));
+
+    if (leerCadena("Nombre del orientador o acompanante: ",
+                   nuevo.orientador, sizeof(nuevo.orientador)) == LECTURA_EOF ||
+        nuevo.orientador[0] == '\0') {
+        printf("\n[Cancelado] Registro abortado sin guardar datos parciales.\n");
+        return 0;
+    }
+
+    if (leerOpcionExacta("Modalidad de asesoria (I=individual, G=grupal): ",
+                         "IG", &nuevo.modalidad) == LECTURA_EOF) {
+        printf("\n[Cancelado] Registro abortado sin guardar datos parciales.\n");
+        return 0;
+    }
+
+    selloTiempoActual(nuevo.selloTiempo, sizeof(nuevo.selloTiempo));
+    actualizarConsistencia(&nuevo);
+
+    reg->datos[reg->n++] = nuevo;
+    reg->hayCambiosSinGuardar = 1;
+
+    printf("\n>> Expediente #%d (%s) registrado. Etapa evolutiva (Super): %s\n",
+           nuevo.idSesion, nuevo.codigoInterno, nuevo.etapaSuper);
+    return 1;
+}
+
+static int aplicarItemsRIASEC(PerfilRIASEC *p) {
+    memset(p, 0, sizeof(*p));
+    for (int i = 0; i < NUM_ITEMS_RIASEC; i++) {
+        printf("Item %2d/%d\n", i + 1, NUM_ITEMS_RIASEC);
+        printf("  A) %s\n", ITEMS_RIASEC[i].textoA);
+        printf("  B) %s\n", ITEMS_RIASEC[i].textoB);
+
+        char r = '?';
+        if (leerOpcionExacta("  Su eleccion (A/B): ", "AB", &r) == LECTURA_EOF) {
+            return LECTURA_EOF;
+        }
+
+        int d = (r == 'A') ? ITEMS_RIASEC[i].dimA : ITEMS_RIASEC[i].dimB;
+        switch (d) {
+            case 0: p->realista++;      break;
+            case 1: p->investigativo++; break;
+            case 2: p->artistico++;     break;
+            case 3: p->social++;        break;
+            case 4: p->emprendedor++;   break;
+            case 5: p->convencional++;  break;
+        }
+    }
+    return LECTURA_OK;
+}
+
+static void mostrarPerfilRIASEC(const Estudiante *e) {
+    printf("\n--- Resultado RIASEC (Instrumento Ipsativo de 18 items) ---\n");
+    printf("R=%d  I=%d  A=%d  S=%d  E=%d  C=%d  (Total ipsativo = 18)\n",
+           e->perfil.realista, e->perfil.investigativo, e->perfil.artistico,
+           e->perfil.social,   e->perfil.emprendedor,   e->perfil.convencional);
+    printf("Codigo Holland (Top 3): %s (Dominante: %c)\n",
+           e->codigoCompuesto, e->codigoDominante);
+    printf("Nota metodologica: Escala ipsativa de eleccion forzada; expresa\n"
+           "preferencias relativas entre dimensiones, no intensidad absoluta.\n");
+
+    if (e->hayEmpateDominante) {
+        printf("Empate detectado en el primer lugar: %s.\n"
+               "Las recomendaciones incluiran opciones de todas ellas.\n",
+               e->letrasEmpatadas);
+    }
+}
+
+/* MODULO 2: Test vocacional RIASEC ipsativo equilibrado. */
+static int testVocacionalRIASEC(Estudiante *e) {
+    if (!e) return 0;
+    printf("\n========== TEST VOCACIONAL RIASEC (%s - %s) ==========\n",
+           e->codigoInterno, e->nombre);
+    printf("Elija exactamente A o B segun su preferencia.\n\n");
+
+    PerfilRIASEC temp;
+    if (aplicarItemsRIASEC(&temp) == LECTURA_EOF) {
+        printf("\n[Cancelado] Test incompleto por cierre de entrada.\n");
+        return 0;
+    }
+
+    e->perfil       = temp;
+    e->testAplicado = 1;
+    calcularCodigoHolland(&e->perfil, &e->codigoDominante,
+                          e->codigoCompuesto, e->letrasEmpatadas,
+                          &e->hayEmpateDominante);
+    actualizarConsistencia(e);
+    mostrarPerfilRIASEC(e);
+    return 1;
+}
+
+/* MODULO 3: Motor de exploracion academica sin sesgo de coseno plano. */
+static void motorRecomendaciones(const Estudiante *e) {
+    if (!e) return;
+    if (!e->testAplicado) {
+        printf("Aplique primero el test RIASEC (opcion 2) a este estudiante.\n");
+        return;
+    }
+
+    printf("\n===== PISTAS DE EXPLORACION ACADEMICA (%s) =====\n", e->nombre);
+    printf("Codigo Holland: %s   Empates: %s   Region: %s\n",
+           e->codigoCompuesto,
+           e->hayEmpateDominante ? e->letrasEmpatadas : "Ninguno",
+           e->region[0] ? e->region : "(no declarada)");
+
+    printf("\n%-38s | %-8s | %s\n", "Campo / Programa a explorar", "Afin.", "Contexto territorial");
+    printf("%.38s-+-%s-+-%.32s\n",
+           "--------------------------------------",
+           "--------",
+           "--------------------------------");
+
+    char objetivos[NUM_DIMENSIONES];
+    int numObj = 0;
+    if (e->hayEmpateDominante) {
+        for (int i = 0; e->letrasEmpatadas[i] != '\0' && numObj < NUM_DIMENSIONES; i++) {
+            objetivos[numObj++] = e->letrasEmpatadas[i];
+        }
+    } else {
+        objetivos[numObj++] = e->codigoCompuesto[0];
+        objetivos[numObj++] = e->codigoCompuesto[1];
+    }
+
+    int mostrados = 0;
+    int porDim = (numObj > 2) ? 1 : 3;
+    char notaReg[96];
+    contextualizarNotaRegional(e->region, notaReg, sizeof(notaReg));
+
+    for (int p = 0; p < numObj && mostrados < MAX_RECOM; p++) {
+        int contDim = 0;
+        for (int i = 0; i < NUM_CARRERAS && mostrados < MAX_RECOM && contDim < porDim; i++) {
+            if (BANCO_CARRERAS[i].codigo == objetivos[p]) {
+                const char *etiqueta = e->hayEmpateDominante
+                                       ? "Emp."
+                                       : ((p == 0) ? "1ra" : "2da");
+                printf("%-38s | %c (%-4s) | %s (%s)\n",
+                       BANCO_CARRERAS[i].carrera,
+                       BANCO_CARRERAS[i].codigo,
+                       etiqueta,
+                       BANCO_CARRERAS[i].contextoBase,
+                       notaReg);
+                mostrados++;
+                contDim++;
+            }
+        }
+    }
+    printf("\nNota: Estas areas son pistas para investigar, no un diagnostico.\n");
+}
+
+/* MODULO 4: Contextualizador territorial. */
+static int contextualizadorRegional(Estudiante *e) {
+    if (!e) return 0;
+    printf("\n=== CONTEXTUALIZACION TERRITORIAL (%s) ===\n", e->nombre);
+
+    char regTemp[MAX_REGION];
+    char areaTemp[MAX_AREA];
+    if (leerCadena("Departamento o municipio de residencia: ",
+                   regTemp, sizeof(regTemp)) == LECTURA_EOF) return 0;
+    if (leerCadena("Area de interes vocacional declarada: ",
+                   areaTemp, sizeof(areaTemp)) == LECTURA_EOF) return 0;
+
+    strncpy(e->region,      regTemp,  sizeof(e->region) - 1);
+    strncpy(e->areaInteres, areaTemp, sizeof(e->areaInteres) - 1);
+    actualizarConsistencia(e);
+
+    printf("\n>> Contexto guardado: region='%s', area='%s'\n",
+           e->region, e->areaInteres);
+    printf(">> Indice de completitud y coherencia actualizado: %d/100\n",
+           e->indiceConsistencia);
+    return 1;
+}
+
+/* MODULO 5: Auditor de completitud y coherencia vocacional. */
+static void auditorConsistencia(Estudiante *e) {
+    if (!e) return;
+    if (!e->testAplicado) {
+        printf("Aplique primero el test RIASEC (opcion 2).\n");
+        return;
+    }
+
+    actualizarConsistencia(e);
+    printf("\n=== AUDITORIA DE COMPLETITUD Y COHERENCIA (%s) ===\n", e->nombre);
+    printf("Region declarada      : %s\n", e->region[0] ? e->region : "(faltante, -25 pts)");
+    printf("Area interes declarada: %s\n", e->areaInteres[0] ? e->areaInteres : "(faltante, -20 pts)");
+    printf("Perfil RIASEC medido  : %s\n", e->codigoCompuesto);
+    printf("Indice de coherencia  : %d/100\n", e->indiceConsistencia);
+
+    if (e->banderaInconsistencia) {
+        printf("ALERTA ORIENTATIVA: Indice inferior a %d. Complete el contexto (opcion 4)\n"
+               "y dialogue con su orientador sobre la relacion entre su area declarada\n"
+               "y sus preferencias RIASEC.\n", NIVEL_CONFIANZA_MIN);
+    } else {
+        printf("Estado: Contexto completo y coherente con el perfil RIASEC.\n");
+    }
+}
+
+/* MODULO 6: Entrevista narrativa de Construccion de Carrera (Savickas) + Yo Futuro. */
+static int entrevistaNarrativaSavickas(Estudiante *e) {
+    if (!e) return 0;
+    printf("\n====== ENTREVISTA NARRATIVA DE CONSTRUCCION DE VIDA (%s) ======\n",
+           e->nombre);
+    printf("Responda con sus propias palabras (se guardaran en su expediente):\n\n");
+
+    char temp[NUM_PREGUNTAS_SAVICKAS][MAX_NARRATIVA];
+    for (int i = 0; i < NUM_PREGUNTAS_SAVICKAS; i++) {
+        printf("%s\n", PREGUNTAS_SAVICKAS[i]);
+        if (leerCadena("> ", temp[i], sizeof(temp[i])) == LECTURA_EOF) {
+            printf("\n[Cancelado] Entrevista incompleta por cierre de entrada.\n");
+            return 0;
+        }
+    }
+
+    for (int i = 0; i < NUM_PREGUNTAS_SAVICKAS; i++) {
+        strncpy(e->narrativa[i], temp[i], sizeof(e->narrativa[i]) - 1);
+        e->narrativa[i][sizeof(e->narrativa[i]) - 1] = '\0';
+    }
+    e->narrativaAplicada = 1;
+
+    if (e->testAplicado) {
+        int idx = indiceDimension(e->codigoDominante);
+        printf("\n--- Reflexion de su 'Yo Futuro' (Perfil %s - %s) ---\n",
+               e->codigoCompuesto, NOMBRES_RIASEC[idx]);
+        printf("Su mensaje guardado: \"%s\"\n", e->narrativa[7]);
+        printf("Pista reflexiva    : %s\n", CONSEJOS_YO_FUTURO[idx]);
+    } else {
+        printf("\n>> Relatos autobiograficos y carta al Yo Futuro guardados.\n");
+    }
+    return 1;
+}
+
+/* MODULO 7: Autoevaluacion de recursos de adaptabilidad CAAS (Savickas). */
+static int evaluarAdaptabilidadCAAS(Estudiante *e) {
+    if (!e) return 0;
+    printf("\n=== RECURSOS DE ADAPTABILIDAD DE CARRERA - CAAS (%s) ===\n", e->nombre);
+    printf("Escala exploratoria: 1 = necesito fortalecerlo, 5 = muy fortalecido.\n\n");
+
+    int temp[NUM_RECURSOS_CAAS] = {0};
+    for (int i = 0; i < NUM_RECURSOS_CAAS; i++) {
+        char prompt[120];
+        snprintf(prompt, sizeof(prompt), "%d. %s (1-5): ", i + 1, NOMBRES_CAAS[i]);
+        if (leerEntero(prompt, 1, 5, &temp[i]) == LECTURA_EOF) {
+            printf("\n[Cancelado] Evaluacion CAAS incompleta.\n");
+            return 0;
+        }
+    }
+
+    int suma = 0;
+    int bajo = 0;
+    for (int i = 0; i < NUM_RECURSOS_CAAS; i++) {
+        e->adaptabilidad[i] = temp[i];
+        suma += temp[i];
+        if (temp[i] <= 2) bajo = 1;
+    }
+    e->caasAplicado = 1;
+
+    const char *nivel = (suma <= 9) ? "BAJO (requiere acompanamiento cercano)"
+                      : (suma <= 15) ? "MODERADO (en consolidacion)"
+                                     : "ALTO (recursos personales fortalecidos)";
+    printf("\nNivel orientativo de adaptabilidad: %s (puntaje %d/20)\n", nivel, suma);
+    if (bajo) {
+        printf("Ruta de apoyo sugerida: Se detecto al menos un recurso en nivel 1-2.\n"
+               "Se recomienda agendar tutoria individual con el orientador %s\n"
+               "o bienestar institucional.\n", e->orientador);
+    }
+    return 1;
+}
+
+/* MODULO 8: Monitor de uso de IA generativa. */
+static int monitorDependenciaIA(Estudiante *e) {
+    if (!e) return 0;
+    printf("\n=== MONITOR DE USO DE IA GENERATIVA (%s) ===\n", e->nombre);
+
+    int ses = 0;
+    if (leerEntero("Sesiones semanales usando IA generativa para tareas "
+                   "academicas/vocacionales (0-30): ",
+                   0, 30, &ses) == LECTURA_EOF) {
+        return 0;
+    }
+
+    e->sesionesSemanaIA = ses;
+    if (e->sesionesSemanaIA >= UMBRAL_DEPENDENCIA_IA) {
+        e->alertaDependenciaIA = 1;
+        printf("\n>> ALERTA ORIENTATIVA: %d sesiones/semana superan el umbral "
+               "referencial (%d).\n", e->sesionesSemanaIA, UMBRAL_DEPENDENCIA_IA);
+        printf("Sugerencia: Verifique que mantiene autonomia en sus decisiones y "
+               "contraste las respuestas con docentes u orientadores.\n");
+    } else {
+        e->alertaDependenciaIA = 0;
+        printf("\n>> Frecuencia moderada (%d sesiones/semana).\n",
+               e->sesionesSemanaIA);
+    }
+    return 1;
+}
+
+/* MODULO 9: Plan de accion a 2 semanas con fecha validada (DD/MM/AAAA). */
+static int definirPlanAccion(Estudiante *e) {
+    if (!e) return 0;
+    printf("\n=== PLAN DE EXPLORACION A DOS SEMANAS (%s) ===\n", e->nombre);
+
+    char acc[MAX_NARRATIVA];
+    char fec[20];
+    if (leerCadena("Accion concreta a realizar en las proximas 2 semanas: ",
+                   acc, sizeof(acc)) == LECTURA_EOF || acc[0] == '\0') {
+        return 0;
+    }
+    if (leerFecha("Fecha de revision con el orientador (DD/MM/AAAA): ",
+                  fec, sizeof(fec)) == LECTURA_EOF) {
+        return 0;
+    }
+
+    strncpy(e->accionConcreta,   acc, sizeof(e->accionConcreta) - 1);
+    strncpy(e->fechaSeguimiento, fec, sizeof(e->fechaSeguimiento) - 1);
+    printf("\n>> Plan de accion registrado para revision el %s.\n",
+           e->fechaSeguimiento);
+    return 1;
+}
+
+/* MODULO 10: Exportacion de expediente individual sin colisiones (usa codigoInterno
+ * e idSesion en el nombre de archivo para evitar sobrescrituras H4-H6). */
+static void generarExpedienteVocacional(const Estudiante *e) {
+    if (!e) return;
+    if (!e->consentimientoDatos) {
+        printf("No existe consentimiento informado para exportar expediente.\n");
+        return;
+    }
+
+    char codSeguro[MAX_CODIGO];
+    sanitizarNombreArchivo(e->codigoInterno, codSeguro, sizeof(codSeguro));
+
+    char ruta[128];
+    snprintf(ruta, sizeof(ruta), "expediente_%04d_%s.txt", e->idSesion, codSeguro);
+
+    FILE *f = fopen(ruta, "w");
+    if (!f) {
+        printf("Error al crear el archivo %s\n", ruta);
+        return;
+    }
+
+    fprintf(f, "================================================================\n");
+    fprintf(f, "  EXPEDIENTE DE ORIENTACION Y DISENO DE VIDA #%04d (%s)\n",
+            e->idSesion, e->codigoInterno);
+    fprintf(f, "================================================================\n\n");
+    fprintf(f, "Estudiante       : %s\n", e->nombre);
+    fprintf(f, "Edad             : %d anos  |  Etapa Super: %s\n",
+            e->edad, e->etapaSuper);
+    if (e->edad < EDAD_MAYORIA) {
+        fprintf(f, "Acudiente        : %s (Autorizacion Ley 1581/2012 verificada)\n",
+                e->acudiente);
+    }
+    fprintf(f, "Semestre/Grado   : %d  |  Modalidad: %s\n",
+            e->semestre, e->modalidad == 'I' ? "Individual" : "Grupal");
+    fprintf(f, "Institucion      : %s\n", e->institucion);
+    fprintf(f, "Orientador       : %s\n", e->orientador);
+    fprintf(f, "Region / Area    : %s / %s\n",
+            e->region[0] ? e->region : "(no declarada)",
+            e->areaInteres[0] ? e->areaInteres : "(por definir)");
+
+    if (e->testAplicado) {
+        fprintf(f, "\n--- PERFIL IPSATIVO RIASEC (HOLLAND) ---\n");
+        fprintf(f, "Codigo Top 3     : %s (R=%d I=%d A=%d S=%d E=%d C=%d)\n",
+                e->codigoCompuesto,
+                e->perfil.realista, e->perfil.investigativo, e->perfil.artistico,
+                e->perfil.social,   e->perfil.emprendedor,   e->perfil.convencional);
+        if (e->hayEmpateDominante) {
+            fprintf(f, "Empate maximo en : %s\n", e->letrasEmpatadas);
+        }
+    }
+
+    if (e->caasAplicado) {
+        fprintf(f, "\n--- RECURSOS DE ADAPTABILIDAD (CAAS) ---\n");
+        for (int i = 0; i < NUM_RECURSOS_CAAS; i++) {
+            fprintf(f, "- %-38s : %d/5\n", NOMBRES_CAAS[i], e->adaptabilidad[i]);
+        }
+    }
+
+    if (e->narrativaAplicada) {
+        fprintf(f, "\n--- RELATOS AUTOBIOGRAFICOS (DISENO DE VIDA - SAVICKAS) ---\n");
+        for (int i = 0; i < NUM_PREGUNTAS_SAVICKAS; i++) {
+            fprintf(f, "%s\n  Respuesta: %s\n", PREGUNTAS_SAVICKAS[i], e->narrativa[i]);
+        }
+    }
+
+    fprintf(f, "\n--- PLAN DE ACCION Y CO-CONSTRUCCION ---\n");
+    fprintf(f, "Accion a 2 sem.  : %s\n",
+            e->accionConcreta[0] ? e->accionConcreta : "(pendiente definir en opcion 9)");
+    fprintf(f, "Fecha de revision: %s\n\n",
+            e->fechaSeguimiento[0] ? e->fechaSeguimiento : "(pendiente)");
+    fprintf(f, "Firma Estudiante: ___________________   Firma Orientador: ___________________\n");
+
+    if (fclose(f) != 0) {
+        printf("Advertencia: error al cerrar %s\n", ruta);
+        return;
+    }
+
+    printf(">> Expediente individual exportado sin colisiones en: %s\n", ruta);
+}
+
+/* MODULO 11: Modulo de apoyo docente (Marco OCDE 2026). */
+static void aplicacionProfesores(void) {
+    printf("\n=== MODULO DE APOYO DOCENTE (MARCO OCDE 2026) ===\n");
+    printf("1. Contextualizar toda recomendacion al entorno socioeconomico local.\n");
+    printf("2. Auditar sesgos demograficos y evitar estereotipos de genero.\n");
+    printf("3. Fomentar el pensamiento critico frente a herramientas de IA.\n");
+    printf("4. Mantener el acompanamiento humano y la entrevista narrativa como eje.\n");
+}
+
+/* MODULO 12: Evaluador de calidad del consejo. */
+static int evaluadorCalidadConsejo(Estudiante *e) {
+    if (!e) return 0;
+    printf("\n=== EVALUADOR DE CALIDAD DEL CONSEJO (%s) ===\n", e->nombre);
+
+    const char *preguntas[5] = {
+        "1. Exactitud de las pistas vocacionales (1-5): ",
+        "2. Ajuste al contexto territorial (1-5):        ",
+        "3. Equidad e imparcialidad (1-5):               ",
+        "4. Transparencia metodologica (1-5):            ",
+        "5. Utilidad practica para la tutoria (1-5):     "
+    };
+
+    int suma = 0;
+    for (int i = 0; i < 5; i++) {
+        int v = 0;
+        if (leerEntero(preguntas[i], 1, 5, &v) == LECTURA_EOF) {
+            printf("\n[Cancelado] Evaluacion incompleta.\n");
+            return 0;
+        }
+        suma += v;
+    }
+
+    e->puntajeCalidad  = (suma * 100) / 25;
+    e->calidadEvaluada = 1;
+    printf("\nPuntaje de calidad registrado: %d/100\n", e->puntajeCalidad);
+    return 1;
+}
+
+/* MODULO 14: Estadisticas y reportes agregados. */
+static void estadisticasYReportes(const Registro *reg) {
+    if (reg->n == 0) {
+        printf("No hay expedientes registrados.\n");
+        return;
+    }
+    printf("\n========== REPORTE AGREGADO (%d expedientes) ==========\n", reg->n);
+
+    int conteo[NUM_DIMENSIONES] = {0};
+    int conTest = 0;
+    int sumaEdad = 0, sumaCalidad = 0, nEvaluados = 0;
+    int nInconsistencia = 0, nDependencia = 0;
+
+    for (int i = 0; i < reg->n; i++) {
+        const Estudiante *e = &reg->datos[i];
+        sumaEdad += e->edad;
+        if (e->calidadEvaluada) {
+            sumaCalidad += e->puntajeCalidad;
+            nEvaluados++;
+        }
+        if (e->banderaInconsistencia) nInconsistencia++;
+        if (e->alertaDependenciaIA)   nDependencia++;
+        if (e->testAplicado) {
+            conTest++;
+            conteo[indiceDimension(e->codigoDominante)]++;
+        }
+    }
+
+    printf("\nDistribucion de perfiles RIASEC dominantes (%d evaluados):\n", conTest);
+    for (int k = 0; k < NUM_DIMENSIONES; k++) {
+        int pct = (conTest > 0) ? (conteo[k] * 100) / conTest : 0;
+        printf("  %c (%-13s): %d (%d%%)\n",
+               LETRAS_RIASEC[k], NOMBRES_RIASEC[k], conteo[k], pct);
+    }
+
+    printf("\nEdad promedio : %d anos\n", sumaEdad / reg->n);
+    if (nEvaluados > 0) {
+        printf("Calidad media : %d/100 (sobre %d sesiones evaluadas)\n",
+               sumaCalidad / nEvaluados, nEvaluados);
+    } else {
+        printf("Calidad media : no evaluada aun\n");
+    }
+    printf("Alertas contexto/coherencia : %d (%d%%)\n",
+           nInconsistencia, (nInconsistencia * 100) / reg->n);
+    printf("Alertas uso intensivo IA    : %d (%d%%)\n",
+           nDependencia, (nDependencia * 100) / reg->n);
+}
+
+/* ===========================================================================
+ *  AVISO ETICO Y MENU PRINCIPAL
+ * =========================================================================== */
+static void alertaEtica(void) {
+    printf("\n*************************************************************\n");
+    printf("*  SISTEMA VOCACIONAL INNOVADOR UNIFICADO (SVI-U) v%-8s *\n", VERSION_APP);
+    printf("*************************************************************\n");
+    printf("Aviso etico: Herramienta exploratoria basada en Holland, Super,\n");
+    printf("Savickas y OCDE 2026. No emite diagnosticos ni reemplaza al\n");
+    printf("orientador humano. Datos protegidos bajo Ley 1581 de 2012.\n");
+    printf("*************************************************************\n");
+}
+
+static void menuPrincipal(Registro *reg) {
+    int opcion = -1;
+    for (;;) {
+        printf("\n+===================================================+\n");
+        printf("|   MENU PRINCIPAL - SVI UNIFICADO v%-15s |\n", VERSION_APP);
+        printf("+===================================================+\n");
+        printf(" 1. Registrar nuevo expediente (Ley 1581/2012 + Super)\n");
+        printf(" 2. Test vocacional RIASEC ipsativo (Top 3 + Empates)\n");
+        printf(" 3. Pistas de exploracion academica territorial\n");
+        printf(" 4. Contextualizador territorial y area de interes\n");
+        printf(" 5. Auditor de completitud y coherencia vocacional\n");
+        printf(" 6. Entrevista narrativa (Savickas) y 'Yo Futuro'\n");
+        printf(" 7. Recursos de adaptabilidad de carrera (CAAS)\n");
+        printf(" 8. Monitor de uso de IA generativa\n");
+        printf(" 9. Definir plan de accion a dos semanas\n");
+        printf("10. Exportar expediente individual (TXT sin colision)\n");
+        printf("11. Modulo de apoyo docente (Marco OCDE 2026)\n");
+        printf("12. Evaluador de calidad del consejo\n");
+        printf("13. Guardar expedientes en CSV\n");
+        printf("14. Estadisticas y reportes agregados\n");
+        printf("15. Consultar expediente completo por codigo interno\n");
+        printf(" 0. Salir (guardado automatico)\n");
+
+        if (leerEntero("Seleccione una opcion: ", 0, 15, &opcion) == LECTURA_EOF) {
+            printf("\n[EOF detectado] Guardando cambios antes de cerrar...\n");
+            if (reg->hayCambiosSinGuardar) persistenciaDatosCSV(reg);
+            break;
+        }
+
+        Estudiante *actual = NULL;
+        if ((opcion >= 2 && opcion <= 10) || opcion == 12) {
+            actual = seleccionarEstudiante(reg);
+            if (!actual) {
+                pausar();
+                continue;
+            }
+        }
+
+        switch (opcion) {
+            case 1:
+                if (registrarEstudiante(reg)) persistenciaDatosCSV(reg);
+                pausar();
+                break;
+            case 2:
+                if (testVocacionalRIASEC(actual)) reg->hayCambiosSinGuardar = 1;
+                pausar();
+                break;
+            case 3:
+                motorRecomendaciones(actual);
+                pausar();
+                break;
+            case 4:
+                if (contextualizadorRegional(actual)) reg->hayCambiosSinGuardar = 1;
+                pausar();
+                break;
+            case 5:
+                auditorConsistencia(actual);
+                pausar();
+                break;
+            case 6:
+                if (entrevistaNarrativaSavickas(actual)) reg->hayCambiosSinGuardar = 1;
+                pausar();
+                break;
+            case 7:
+                if (evaluarAdaptabilidadCAAS(actual)) reg->hayCambiosSinGuardar = 1;
+                pausar();
+                break;
+            case 8:
+                if (monitorDependenciaIA(actual)) reg->hayCambiosSinGuardar = 1;
+                pausar();
+                break;
+            case 9:
+                if (definirPlanAccion(actual)) reg->hayCambiosSinGuardar = 1;
+                pausar();
+                break;
+            case 10:
+                generarExpedienteVocacional(actual);
+                pausar();
+                break;
+            case 11:
+                aplicacionProfesores();
+                pausar();
+                break;
+            case 12:
+                if (evaluadorCalidadConsejo(actual)) reg->hayCambiosSinGuardar = 1;
+                pausar();
+                break;
+            case 13:
+                persistenciaDatosCSV(reg);
+                pausar();
+                break;
+            case 14:
+                estadisticasYReportes(reg);
+                pausar();
+                break;
+            case 15:
+                consultarExpedienteCompleto(reg);
+                pausar();
+                break;
+            case 0:
+                if (reg->hayCambiosSinGuardar) persistenciaDatosCSV(reg);
+                printf("\nSesion finalizada.\n");
+                return;
+            default:
+                printf("Opcion invalida.\n");
+        }
+    }
+}
+
+int main(void) {
+    Registro registro;
+    memset(&registro, 0, sizeof(registro));
+
+    alertaEtica();
+    cargarDatosCSV(&registro);
+    menuPrincipal(&registro);
+    return 0;
+}
+
+/* <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+ *  [FIN PARTE 4 - INTEGRANTE 4: CARLOS HERNANDEZ GOMEZ]
+ *  Aqui termina el codigo de CARLOS HERNANDEZ GOMEZ y finaliza el programa.
+ * <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<< */
